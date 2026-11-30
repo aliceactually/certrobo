@@ -333,13 +333,17 @@
             IdnMapping idn = new();
             commonName = idn.GetAscii(commonName);
         }
-        if (commonName.Except("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~*").Any())
+        if (IpAddressPolicy.TryParseAddress(commonName, out var address))
+        {
+            commonName = address.ToString();
+        }
+        else if (commonName.Except("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~*").Any())
         {
             errorMessage = "Common Name contains illegal characters";
         }
         else if (!IssuancePolicyService.IsValidRequestedDnsIdentity(commonName, out _))
         {
-            errorMessage = "Common Name is not a valid DNS name";
+            errorMessage = "Common Name is not a valid DNS name or IP address";
         }
 
         if (!string.IsNullOrEmpty(errorMessage))
@@ -389,9 +393,12 @@
             return Task.CompletedTask;
         }
 
-        if (!IssuancePolicyService.IsValidRequestedDnsIdentity(commonName, out string canonicalCn))
+        string canonicalCn;
+        if (IpAddressPolicy.TryParseAddress(commonName, out var cnIp))
+            canonicalCn = cnIp.ToString();
+        else if (!IssuancePolicyService.IsValidRequestedDnsIdentity(commonName, out canonicalCn))
         {
-            ShowErrorDialogue("Common Name is not a valid DNS name");
+            ShowErrorDialogue("Common Name is not a valid DNS name or IP address");
             return Task.CompletedTask;
         }
 
@@ -399,9 +406,12 @@
         List<string> sanArray = [];
         foreach (string san in subjectAlternativeNames.Split(',', StringSplitOptions.RemoveEmptyEntries))
         {
-            if (!IssuancePolicyService.IsValidRequestedDnsIdentity(san, out string canonicalSan))
+            string canonicalSan;
+            if (IpAddressPolicy.TryParseAddress(san, out var sanIp))
+                canonicalSan = sanIp.ToString();
+            else if (!IssuancePolicyService.IsValidRequestedDnsIdentity(san, out canonicalSan))
             {
-                ShowErrorDialogue("Subject Alternative Name(s) contains at least one invalid DNS name");
+                ShowErrorDialogue("Subject Alternative Name(s) contains at least one invalid DNS name or IP address");
                 return Task.CompletedTask;
             }
             sanArray.Add(canonicalSan);

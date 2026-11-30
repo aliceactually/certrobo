@@ -584,7 +584,9 @@ public class CryptoFactory
         Dictionary<DerObjectIdentifier, X509Extension> extensions = [];
         if (subjectAlternativeNames.Length > 0)
         {
-            GeneralNames san = new(subjectAlternativeNames.Select(n => new GeneralName(GeneralName.DnsName, n)).ToArray());
+            GeneralNames san = new(subjectAlternativeNames.Select(n => new GeneralName(
+                Services.IpAddressPolicy.TryParseAddress(n, out _) ? GeneralName.IPAddress : GeneralName.DnsName,
+                n)).ToArray());
             Asn1OctetString bytes = new DerOctetString(san);
             extensions.Add(X509Extensions.SubjectAlternativeName, new X509Extension(false, bytes));
         }

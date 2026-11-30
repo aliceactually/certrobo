@@ -2200,7 +2200,7 @@ public sealed class CertificateAuthorityService
                         SerialNumberHex = $"DENIED-{Guid.NewGuid():N}"[..24],
                         ProfileId = req.Profile.ProfileId,
                         CommonName = req.CommonName,
-                        SubjectAlternativeNamesCsv = string.Join(",", req.CanonicalDnsIdentities),
+                        SubjectAlternativeNamesCsv = string.Join(",", req.CanonicalSanIdentities),
                         SubjectDistinguishedName = req.SubjectName.ToString(),
                         IssuerDistinguishedName = issuerCert.Subject,
                         KeyAlgorithm = req.Profile.KeyFamily.ToString().ToUpperInvariant(),
@@ -2240,7 +2240,7 @@ public sealed class CertificateAuthorityService
                     byte[] csrSpkiDer = SubjectPublicKeyInfoFactory
                         .CreateSubjectPublicKeyInfo(req.PublicKey)
                         .GetDerEncoded();
-                    string requestedSansCsv = string.Join(",", req.CanonicalDnsIdentities);
+                    string requestedSansCsv = string.Join(",", req.CanonicalSanIdentities);
 
                     List<IssuedCertificateRecord> existingCandidates = await db.IssuedCertificates
                         .AsNoTracking()
@@ -2296,7 +2296,7 @@ public sealed class CertificateAuthorityService
                     SerialNumberHex = serialHex,
                     ProfileId = req.Profile.ProfileId,
                     CommonName = req.CommonName,
-                    SubjectAlternativeNamesCsv = string.Join(",", req.CanonicalDnsIdentities),
+                    SubjectAlternativeNamesCsv = string.Join(",", req.CanonicalSanIdentities),
                     SubjectDistinguishedName = req.SubjectName.ToString(),
                     IssuerDistinguishedName = string.Empty,
                     KeyAlgorithm = req.Profile.KeyFamily.ToString().ToUpperInvariant(),
@@ -3868,7 +3868,7 @@ public sealed class CertificateAuthorityService
             SerialNumberHex = $"DENIED-{Guid.NewGuid():N}"[..24],
             ProfileId = validatedCsr?.Profile.ProfileId ?? "unknown",
             CommonName = validatedCsr?.CommonName ?? "invalid",
-            SubjectAlternativeNamesCsv = validatedCsr != null ? string.Join(",", validatedCsr.CanonicalDnsIdentities) : string.Empty,
+            SubjectAlternativeNamesCsv = validatedCsr != null ? string.Join(",", validatedCsr.CanonicalSanIdentities) : string.Empty,
             SubjectDistinguishedName = validatedCsr?.SubjectName.ToString() ?? string.Empty,
             IssuerDistinguishedName = string.Empty,
             KeyAlgorithm = validatedCsr?.Profile.KeyFamily.ToString().ToUpperInvariant() ?? "UNKNOWN",
@@ -4407,11 +4407,15 @@ public sealed class CertificateAuthorityService
         }
         certReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(ekuOids, critical: false));
 
-        // 4. SubjectAlternativeName (DNS names)
+        // 4. SubjectAlternativeName (typed DNS names and IP addresses)
         SubjectAlternativeNameBuilder sanBuilder = new();
         foreach (string dnsName in req.CanonicalDnsIdentities)
         {
             sanBuilder.AddDnsName(dnsName);
+        }
+        foreach (string address in req.CanonicalIpIdentities)
+        {
+            sanBuilder.AddIpAddress(System.Net.IPAddress.Parse(address));
         }
         certReq.CertificateExtensions.Add(sanBuilder.Build());
 
@@ -4506,6 +4510,21 @@ public sealed class CertificateAuthorityService
         if (!expectedSpki.SequenceEqual(actualSpki))
         {
             throw new CryptographicException("Issued leaf certificate public key does not match CSR public key.");
+        }
+
+        // Verify typed SANs exactly: adding IP support must not let missing or
+        // substituted addresses pass the post-signing validation boundary.
+        System.Security.Cryptography.X509Certificates.X509Extension sanExtension = leafCert.Extensions["2.5.29.17"]
+            ?? throw new CryptographicException("Issued leaf certificate is missing Subject Alternative Name.");
+        GeneralName[] names = GeneralNames.GetInstance(Asn1Object.FromByteArray(sanExtension.RawData)).GetNames();
+        X509SubjectAlternativeNameExtension typedSans = new(sanExtension.RawData, sanExtension.Critical);
+        if (names.Any(name => name.TagNo != GeneralName.DnsName && name.TagNo != GeneralName.IPAddress)
+            || !typedSans.EnumerateDnsNames().ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals(req.CanonicalDnsIdentities)
+            || !typedSans.EnumerateIPAddresses().Select(ip => ip.ToString()).ToHashSet(StringComparer.Ordinal)
+                .SetEquals(req.CanonicalIpIdentities))
+        {
+            throw new CryptographicException("Issued leaf certificate SAN identities do not match the validated request.");
         }
 
         // 5. Verify validity bounds

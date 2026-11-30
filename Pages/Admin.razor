@@ -1044,7 +1044,7 @@
                             <tr>
                                 <th scope="col">Username</th>
                                 <th scope="col">Roles</th>
-                                <th scope="col">Allowed Domain Rules</th>
+                                <th scope="col">Allowed Identity Rules</th>
                                 <th scope="col">Status</th>
                                 <th scope="col" class="text-end">Manage</th>
                             </tr>
@@ -1080,7 +1080,7 @@
                                                 <div class="d-flex flex-wrap gap-1">
                                                     @foreach (var perm in u.DirectPermissions)
                                                     {
-                                                        <span class="badge bg-secondary">@perm.DomainPattern (@perm.AllowedProfileId)</span>
+                                                        <span class="badge bg-secondary">@perm.IdentityType: @perm.DomainPattern (@perm.AllowedProfileId)</span>
                                                     }
                                                 </div>
                                             }
@@ -1160,15 +1160,17 @@
                         </div>
                     }
 
-                    <h4 class="h5 mb-2">Authorised Domain &amp; Profile Rules</h4>
+                    <h4 class="h5 mb-2">Authorised Identity &amp; Profile Rules</h4>
                     <p class="text-muted-theme small mb-3">
                         <code>*.example.com</code> authorises any subdomain (including wildcard certificates) and the apex <code>example.com</code>.
                         A bare domain <code>example.com</code> authorises only that exact name.
+                        DNS <code>*</code> grants no IP rights. IP rules accept exact addresses or IPv4/IPv6 CIDRs;
+                        network addresses must have no host bits set.
                     </p>
 
                     @if (u.DirectPermissions.Count == 0)
                     {
-                        <p class="text-muted-theme fst-italic mb-3">This account currently has no domain permission rules assigned.</p>
+                        <p class="text-muted-theme fst-italic mb-3">This account currently has no direct identity permission rules assigned.</p>
                     }
                     else
                     {
@@ -1176,7 +1178,7 @@
                             @foreach (var perm in u.DirectPermissions)
                             {
                                 <span class="permission-chip">
-                                    <span><strong>@perm.DomainPattern</strong> <small class="text-muted-theme">(profile: @perm.AllowedProfileId)</small></span>
+                                    <span><strong>@perm.IdentityType: @perm.DomainPattern</strong> <small class="text-muted-theme">(profile: @perm.AllowedProfileId)</small></span>
                                     <button type="button"
                                             class="permission-remove-btn"
                                             aria-label="@($"Remove domain permission {perm.DomainPattern} for {u.UserName}")"
@@ -1189,14 +1191,48 @@
                         </div>
                     }
 
+                    @if (u.RolePermissions.Count > 0)
+                    {
+                        <h5>Permissions Inherited From Roles</h5>
+                        <p class="small text-muted-theme">Removing one of these rules affects every member of that role.</p>
+                        @foreach (var perm in u.RolePermissions)
+                        {
+                            <div class="permission-chip mb-2">
+                                <span>@perm.SubjectValue: <strong>@perm.IdentityType: @perm.DomainPattern</strong> (profile: @perm.AllowedProfileId)</span>
+                                <button type="button" class="permission-remove-btn" title="Remove role permission for all members"
+                                        aria-label="@($"Remove {perm.DomainPattern} for all members of {perm.SubjectValue}")"
+                                        @onclick="() => RemovePermissionClick(perm.Id)">&times;</button>
+                            </div>
+                        }
+                    }
+
                     <div class="operation-panel" style="max-width: 760px;">
-                        <h4>Add Domain Permission Rule</h4>
+                        <h4>Add Identity Permission Rule</h4>
+                        <div class="row g-3 mb-3">
+                            <div class="col-md-6">
+                                <label class="form-label" for="permission-identity-type">Identity Type</label>
+                                <select id="permission-identity-type" class="form-select" @bind="selectedUserIdentityType">
+                                    <option value="Dns">DNS name / pattern</option>
+                                    <option value="Ip">IP address / CIDR</option>
+                                </select>
+                            </div>
+                            <div class="col-md-6">
+                                <label class="form-label" for="permission-subject">Grant To</label>
+                                <select id="permission-subject" class="form-select" @bind="selectedPermissionRole">
+                                    <option value="">This user only</option>
+                                    @foreach (string role in u.Roles)
+                                    {
+                                        <option value="@role">All members of role: @role</option>
+                                    }
+                                </select>
+                            </div>
+                        </div>
                         <div class="row g-3 align-items-end">
                             <div class="col-md-5">
-                                <label class="form-label" for="add-domain-pattern">Domain Pattern</label>
+                                <label class="form-label" for="add-domain-pattern">DNS Pattern or IP Network</label>
                                 <input id="add-domain-pattern"
                                        class="form-control"
-                                       placeholder="e.g. *.contoso.com or contoso.com"
+                                       placeholder="e.g. *.example.com, 192.0.2.0/24 or 2001:db8::/32"
                                        @bind="selectedUserDomainPattern" />
                             </div>
                             <div class="col-md-4">
@@ -1724,6 +1760,8 @@
     private bool showPasswordResetForSelectedUser = false;
     private string selectedUserNewPassword = "";
     private string selectedUserDomainPattern = "";
+    private string selectedUserIdentityType = PermissionIdentityTypes.Dns;
+    private string selectedPermissionRole = "";
     private string selectedUserAllowedProfile = "*";
 
     private string newUserName = "";
@@ -1849,6 +1887,8 @@
         showPasswordResetForSelectedUser = false;
         selectedUserNewPassword = "";
         selectedUserDomainPattern = "";
+        selectedPermissionRole = "";
+        selectedUserIdentityType = PermissionIdentityTypes.Dns;
         selectedUserAllowedProfile = "*";
     }
 
@@ -2266,25 +2306,30 @@
     {
         if (string.IsNullOrWhiteSpace(selectedUserDomainPattern))
         {
-            Notify(Radzen.NotificationSeverity.Warning, "Domain Pattern Required", "Enter a domain pattern (e.g. *.contoso.com) to add.");
+            Notify(Radzen.NotificationSeverity.Warning, "Identity Pattern Required", "Enter a DNS pattern, IP address or CIDR network to add.");
             return;
         }
-        var (ok, err) = await AccountService.AddDomainPermissionAsync("User", userId, selectedUserDomainPattern, selectedUserAllowedProfile);
+        var (ok, err) = await AccountService.AddDomainPermissionAsync(
+            string.IsNullOrEmpty(selectedPermissionRole) ? "User" : "Role",
+            string.IsNullOrEmpty(selectedPermissionRole) ? userId : selectedPermissionRole,
+            selectedUserDomainPattern, selectedUserAllowedProfile, identityType: selectedUserIdentityType);
         if (!ok)
         {
             Notify(Radzen.NotificationSeverity.Error, "Policy Error", err ?? "Invalid pattern.");
             return;
         }
         selectedUserDomainPattern = "";
+        selectedPermissionRole = "";
+        selectedUserIdentityType = PermissionIdentityTypes.Dns;
         await ReloadAllAsync();
-        Notify(Radzen.NotificationSeverity.Success, "Permission Added", "Domain permission rule added.");
+        Notify(Radzen.NotificationSeverity.Success, "Permission Added", "Identity permission rule added.");
     }
 
     private async Task RemovePermissionClick(int ruleId)
     {
         await AccountService.RemoveDomainPermissionAsync(ruleId);
         await ReloadAllAsync();
-        Notify(Radzen.NotificationSeverity.Info, "Permission Removed", "Domain permission rule removed.");
+        Notify(Radzen.NotificationSeverity.Info, "Permission Removed", "Identity permission rule removed.");
     }
 
     private Task RevokeCertClick(int certId)

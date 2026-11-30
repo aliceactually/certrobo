@@ -1058,7 +1058,7 @@ static async Task<IssuanceOutcome?> TryRecoverExistingIssuedCertificateForCsrAsy
     byte[] csrSpkiDer = Org.BouncyCastle.X509.SubjectPublicKeyInfoFactory
         .CreateSubjectPublicKeyInfo(validatedCsr.PublicKey)
         .GetDerEncoded();
-    string requestedSansCsv = string.Join(",", validatedCsr.CanonicalDnsIdentities);
+    string requestedSansCsv = string.Join(",", validatedCsr.CanonicalSanIdentities);
     DateTimeOffset now = DateTimeOffset.UtcNow;
 
     List<IssuedCertificateRecord> candidates = await db.IssuedCertificates
