@@ -20,6 +20,12 @@ public class ApplicationUser : IdentityUser
     public string? DisplayName { get; set; }
 }
 
+public static class PermissionIdentityTypes
+{
+    public const string Dns = "Dns";
+    public const string Ip = "Ip";
+}
+
 public class DomainPermissionRule
 {
     [Key]
@@ -35,7 +41,11 @@ public class DomainPermissionRule
 
     [Required]
     [MaxLength(256)]
-    public string DomainPattern { get; set; } = string.Empty; // e.g., "*.contoso.com", "contoso.com", "*"
+    public string DomainPattern { get; set; } = string.Empty; // DNS pattern, or IP network when IdentityType is Ip
+
+    [Required]
+    [MaxLength(16)]
+    public string IdentityType { get; set; } = PermissionIdentityTypes.Dns;
 
     [Required]
     [MaxLength(128)]
@@ -415,6 +425,9 @@ public class CertRoboDbContext(DbContextOptions<CertRoboDbContext> options)
         base.OnModelCreating(builder);
 
         builder.Entity<DomainPermissionRule>()
+            .Property(r => r.IdentityType).HasDefaultValue(PermissionIdentityTypes.Dns);
+
+        builder.Entity<DomainPermissionRule>()
             .HasIndex(r => new { r.SubjectType, r.SubjectValue, r.DomainPattern, r.AllowedProfileId })
             .IsUnique();
 
@@ -592,6 +605,31 @@ public class CertRoboDbContext(DbContextOptions<CertRoboDbContext> options)
         }
 
         await Database.EnsureCreatedAsync(cancellationToken);
+        // Existing grants remain DNS-only. In particular, legacy "*" must never
+        // acquire IP issuance rights when this feature is enabled.
+        bool closeConnection = Database.GetDbConnection().State != System.Data.ConnectionState.Open;
+        if (closeConnection) await Database.OpenConnectionAsync(cancellationToken);
+        try
+        {
+            await using DbCommand columns = Database.GetDbConnection().CreateCommand();
+            columns.CommandText = "PRAGMA table_info('DomainPermissionRules')";
+            bool hasIdentityType = false;
+            await using (DbDataReader reader = await columns.ExecuteReaderAsync(cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken))
+                    hasIdentityType |= reader.GetString(1) == "IdentityType";
+            }
+            if (!hasIdentityType)
+            {
+                await Database.ExecuteSqlRawAsync(
+                    "ALTER TABLE \"DomainPermissionRules\" ADD COLUMN \"IdentityType\" TEXT NOT NULL DEFAULT 'Dns'",
+                    cancellationToken);
+            }
+        }
+        finally
+        {
+            if (closeConnection) await Database.CloseConnectionAsync();
+        }
         try
         {
             string? dataSource = Database.GetDbConnection().DataSource;

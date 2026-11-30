@@ -13,7 +13,10 @@ public sealed record UserSummaryDto(
     bool IsDisabled,
     DateTimeOffset CreatedAtUtc,
     IReadOnlyList<string> Roles,
-    IReadOnlyList<DomainPermissionRule> DirectPermissions);
+    IReadOnlyList<DomainPermissionRule> DirectPermissions)
+{
+    public IReadOnlyList<DomainPermissionRule> RolePermissions { get; init; } = [];
+}
 
 public sealed class AccountManagementService(
     UserManager<ApplicationUser> userManager,
@@ -246,17 +249,35 @@ public sealed class AccountManagementService(
         string subjectValue,
         string domainPattern,
         string allowedProfileId = "*",
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string identityType = PermissionIdentityTypes.Dns)
     {
         if (subjectType != "User" && subjectType != "Role")
         {
             return (false, "SubjectType must be 'User' or 'Role'.");
         }
 
-        string canonicalPattern = DomainPolicyEvaluator.CanonicaliseDomainPatternOrIdentity(domainPattern);
-        if (string.IsNullOrEmpty(canonicalPattern))
+        if (subjectType == "User" && await userManager.FindByIdAsync(subjectValue) == null
+            || subjectType == "Role" && !await roleManager.RoleExistsAsync(subjectValue))
         {
-            return (false, "Domain pattern is invalid.");
+            return (false, "Permission subject does not exist.");
+        }
+
+        string canonicalPattern;
+        if (identityType == PermissionIdentityTypes.Ip)
+        {
+            if (!IpAddressPolicy.TryCanonicaliseNetwork(domainPattern, out canonicalPattern))
+                return (false, "IP permission must be an IPv4/IPv6 address or CIDR network with no host bits set. Scoped and IPv4-mapped IPv6 addresses are not supported.");
+        }
+        else if (identityType == PermissionIdentityTypes.Dns)
+        {
+            canonicalPattern = DomainPolicyEvaluator.CanonicaliseDomainPatternOrIdentity(domainPattern);
+            if (canonicalPattern != "*" && !IssuancePolicyService.IsValidRequestedDnsIdentity(canonicalPattern, out _))
+                return (false, "Domain pattern is invalid. Choose IP address / CIDR for IP permissions.");
+        }
+        else
+        {
+            return (false, "Unknown permission identity type.");
         }
 
         if (allowedProfileId != "*" && !CertificateProfiles.All.ContainsKey(allowedProfileId))
@@ -268,6 +289,7 @@ public sealed class AccountManagementService(
             r => r.SubjectType == subjectType
               && r.SubjectValue == subjectValue
               && r.DomainPattern == canonicalPattern
+              && r.IdentityType == identityType
               && r.AllowedProfileId == allowedProfileId,
             cancellationToken);
 
@@ -278,6 +300,7 @@ public sealed class AccountManagementService(
                 SubjectType = subjectType,
                 SubjectValue = subjectValue,
                 DomainPattern = canonicalPattern,
+                IdentityType = identityType,
                 AllowedProfileId = allowedProfileId
             });
             await dbContext.SaveChangesAsync(cancellationToken);
@@ -303,14 +326,14 @@ public sealed class AccountManagementService(
             .ToListAsync(cancellationToken);
 
         List<DomainPermissionRule> allUserRules = await dbContext.DomainPermissionRules
-            .Where(r => r.SubjectType == "User")
+            .Where(r => r.SubjectType == "User" || r.SubjectType == "Role")
             .ToListAsync(cancellationToken);
 
         List<UserSummaryDto> summaries = new(users.Count);
         foreach (ApplicationUser u in users)
         {
             IList<string> roles = await userManager.GetRolesAsync(u);
-            List<DomainPermissionRule> rules = allUserRules.Where(r => r.SubjectValue == u.Id).ToList();
+            List<DomainPermissionRule> rules = allUserRules.Where(r => r.SubjectType == "User" && r.SubjectValue == u.Id).ToList();
             summaries.Add(new UserSummaryDto(
                 u.Id,
                 u.UserName ?? string.Empty,
@@ -319,7 +342,10 @@ public sealed class AccountManagementService(
                 u.IsDisabled,
                 u.CreatedAtUtc,
                 roles.ToList(),
-                rules));
+                rules)
+            {
+                RolePermissions = allUserRules.Where(r => r.SubjectType == "Role" && roles.Contains(r.SubjectValue)).ToArray()
+            });
         }
 
         return summaries;

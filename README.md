@@ -473,10 +473,17 @@ Installing a root on the server does not distribute trust to browsers or other c
    * `tls-server-rsa-2048` (RSA 2048, `digitalSignature` + `keyEncipherment`, `serverAuth` + `clientAuth`)
    * `tls-server-rsa-4096` (RSA 4096, `digitalSignature` + `keyEncipherment`, `serverAuth` + `clientAuth`)
 
-2. **Domain Policy Rules**
+2. **DNS and IP Identity Policy Rules**
    * Wildcard pattern `*.contoso.com` authorises any subdomain of `contoso.com` (including wildcard certificates like `*.contoso.com`) as well as the apex domain `contoso.com`.
    * A bare domain like `contoso.com` matches only that exact apex domain.
-   * A single `*` allows all valid multi-label DNS domains.
+   * A single `*` allows all valid multi-label DNS domains. DNS rules never authorise IP addresses.
+   * In **Administration → Local accounts**, select a user and add an identity permission with type **IP address / CIDR**. Grant it to that user or explicitly to all members of one of their roles, and select the permitted certificate profile. Inherited role permissions are displayed separately; removing one affects every member of that role.
+   * IP permissions accept an exact IPv4/IPv6 address (stored as `/32` or `/128`) or a CIDR network, for example `192.0.2.0/24` or `2001:db8::/48`. A CIDR must name the network itself: `192.0.2.7/24` is rejected rather than silently widened to `192.0.2.0/24`. Universal IP grants are explicit and separate: `0.0.0.0/0` for IPv4 and `::/0` for IPv6. A network grant permits certificates for individual addresses in that network; it never places a CIDR range in a leaf SAN.
+   * Every requested DNS and IP identity must match a user or role grant for the selected profile. A mixed request is rejected in full if any identity lacks permission. This includes link-local addresses that appliances may add automatically; private, link-local and loopback addresses receive no implicit exceptions.
+   * IP matching uses address bytes and prefix bits, with no DNS resolution or IPv4/IPv6 cross-family matching. IPv6 text is canonicalised for display and records. IPv4 must use four decimal components without leading zeroes. Scoped IPv6 addresses (`%interface`), bracketed/port-qualified addresses, IPv4-mapped IPv6 and legacy abbreviated/octal/hexadecimal IPv4 forms are rejected. Request a mapped address as an ordinary IPv4 literal instead.
+   * The CSR generator accepts DNS names and IP literals in its SAN list. Imported appliance CSRs may have a descriptive Common Name, such as `Web server-device`, when valid SAN identities are present. DNS/IP Common Names still require permission and are included in the issued SANs; a descriptive label alone is insufficient. CSR signatures are always verified against the original signed request.
+   * The certificate ledger and retry recovery include both DNS and IP identities. Existing databases are upgraded automatically on startup; existing permission rows, including `*`, remain DNS-only. Back up application state before upgrading. An older binary cannot enforce IP grants, so do not roll back while relying on them.
+   * Issuing-chain restrictions remain enforced. DNS NameConstraints continue to apply to DNS identities; IP NameConstraints on an imported CA chain remain unsupported and cause chain rejection rather than being ignored.
 
 3. **Password Recovery & Break-Glass Reset**
    * Administrators can enable/disable accounts and reset passwords from `/admin`. Disabling an account or resetting its password immediately rotates its `SecurityStamp` and invalidates active sessions.

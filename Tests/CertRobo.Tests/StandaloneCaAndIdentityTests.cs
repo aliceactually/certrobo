@@ -19,7 +19,7 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace CertRobo.Tests;
 
-public class StandaloneCaAndIdentityTests : IDisposable
+public partial class StandaloneCaAndIdentityTests : IDisposable
 {
     private readonly string _tempRoot;
     private readonly string _sqliteFilePath;
@@ -204,10 +204,10 @@ public class StandaloneCaAndIdentityTests : IDisposable
         Assert.False(tamperedValid);
         Assert.Contains("signature", tamperedErr, StringComparison.OrdinalIgnoreCase);
 
-        // 4. Unsupported SAN type (IP address SAN instead of DNS SAN)
+        // 4. Unsupported SAN type (URI instead of DNS/IP SAN)
         var pairParams = kp.ToAsymmetricCipherKeyPair();
         X509Name subject = new("CN=api.dev.contoso.com,C=US,ST=Washington,L=Redmond,O=Contoso");
-        GeneralNames ipSan = new(new GeneralName(GeneralName.IPAddress, "10.0.0.1"));
+        GeneralNames ipSan = new(new GeneralName(GeneralName.UniformResourceIdentifier, "https://example.com/"));
         Dictionary<DerObjectIdentifier, Org.BouncyCastle.Asn1.X509.X509Extension> ipExts = new()
         {
             [X509Extensions.SubjectAlternativeName] = new(false, new DerOctetString(ipSan))

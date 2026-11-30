@@ -1,3 +1,4 @@
+using System.Net;
 using CertRobo.Data;
 using CertRobo.Models;
 using Microsoft.AspNetCore.Identity;
@@ -19,7 +20,12 @@ public sealed record ValidatedCsrRequest(
     CertificateProfileDefinition Profile,
     string CommonName,
     IReadOnlyList<string> CanonicalDnsIdentities,
-    X509Name SubjectName);
+    X509Name SubjectName)
+{
+    public IReadOnlyList<string> CanonicalIpIdentities { get; init; } = [];
+    public IReadOnlyList<string> CanonicalSanIdentities =>
+        CanonicalDnsIdentities.Concat(CanonicalIpIdentities).ToArray();
+}
 
 public sealed record PolicyEvaluationResult(
     bool IsAllowed,
@@ -112,8 +118,16 @@ public sealed class IssuancePolicyService(
 
         List<string> deniedDomains = validatedCsr.CanonicalDnsIdentities
             .Where(domain => !profileMatchingRules.Any(rule =>
-                DomainPolicyEvaluator.DomainMatchesPattern(domain, rule.DomainPattern)))
+                rule.IdentityType == PermissionIdentityTypes.Dns
+                && DomainPolicyEvaluator.DomainMatchesPattern(domain, rule.DomainPattern)))
             .ToList();
+
+        List<string> deniedIps = validatedCsr.CanonicalIpIdentities
+            .Where(address => !profileMatchingRules.Any(rule =>
+                rule.IdentityType == PermissionIdentityTypes.Ip
+                && IpAddressPolicy.Matches(address, rule.DomainPattern)))
+            .ToList();
+        deniedDomains.AddRange(deniedIps);
 
         if (deniedDomains.Count > 0)
         {
@@ -251,6 +265,7 @@ public sealed class IssuancePolicyService(
         CertificationRequestInfo info;
         X509Name subject;
         List<string> rawDnsNames = [];
+        List<string> ipNames = [];
         string commonName = string.Empty;
 
         try
@@ -277,7 +292,14 @@ public sealed class IssuancePolicyService(
                         {
                             commonName = cnVal;
                         }
-                        rawDnsNames.Add(cnVal);
+                        // A descriptive appliance CN is a label when SANs supply
+                        // identities. Genuine DNS/IP CNs still need permission.
+                        if (IsValidRequestedDnsIdentity(cnVal, out _))
+                            rawDnsNames.Add(cnVal);
+                        else if (IpAddressPolicy.TryParseAddress(cnVal, out IPAddress cnIp))
+                            ipNames.Add(cnIp.ToString());
+                        else if (IPAddress.TryParse(cnVal, out _))
+                            return (false, "Common Name contains an unsupported IP address representation", null);
                     }
                 }
                 else if (X509Name.C.Equals(oids[i]))
@@ -290,7 +312,7 @@ public sealed class IssuancePolicyService(
                 }
             }
 
-            // Inspect attributes and requested extensions; reject unsupported extensions (like CA BasicConstraints) and non-DNS SANs
+            // Inspect extensions; allow DNS/IP SANs, reject other name forms and CA requests.
             Asn1Set? attributes = info.Attributes;
             if (attributes != null)
             {
@@ -332,16 +354,27 @@ public sealed class IssuancePolicyService(
                                     GeneralNames sans = GeneralNames.GetInstance(Asn1Object.FromByteArray(sanOctets));
                                     GeneralName[] sanEntries = sans.GetNames();
                                     if (sanEntries.Length > MaxCsrDnsSanEntries
-                                        || rawDnsNames.Count + sanEntries.Length > MaxCsrDnsSanEntries + 1)
+                                        || rawDnsNames.Count + ipNames.Count + sanEntries.Length > MaxCsrDnsSanEntries + MaxCsrSubjectRdns)
                                     {
                                         return (false, $"CSR contains too many Subject Alternative Name entries (maximum {MaxCsrDnsSanEntries})", null);
                                     }
 
                                     foreach (GeneralName gn in sanEntries)
                                     {
+                                        if (gn.TagNo == GeneralName.IPAddress)
+                                        {
+                                            byte[] octets = Asn1OctetString.GetInstance(gn.Name).GetOctets();
+                                            if (octets.Length != 4 && octets.Length != 16)
+                                                return (false, "IP Subject Alternative Name must contain 4 or 16 bytes", null);
+                                            IPAddress address = new(octets);
+                                            if (!IpAddressPolicy.TryParseAddress(address.ToString(), out _))
+                                                return (false, "IPv4-mapped IPv6 SANs are not supported; request the IPv4 address directly", null);
+                                            ipNames.Add(address.ToString());
+                                            continue;
+                                        }
                                         if (gn.TagNo != GeneralName.DnsName)
                                         {
-                                            return (false, $"Unsupported Subject Alternative Name type (tag {gn.TagNo}); only DNS names are permitted", null);
+                                            return (false, $"Unsupported Subject Alternative Name type (tag {gn.TagNo}); only DNS names and IP addresses are permitted", null);
                                         }
                                         string dnsVal = DerIA5String.GetInstance(gn.Name).GetString().Trim();
                                         if (string.IsNullOrWhiteSpace(dnsVal))
@@ -410,9 +443,9 @@ public sealed class IssuancePolicyService(
             return (false, "The CSR provided could not be decoded", null);
         }
 
-        if (rawDnsNames.Count == 0)
+        if (rawDnsNames.Count == 0 && ipNames.Count == 0)
         {
-            return (false, "CSR does not contain any Common Name or DNS Subject Alternative Name", null);
+            return (false, "CSR does not contain a valid DNS/IP Common Name or Subject Alternative Name", null);
         }
 
         List<string> canonicalNames = [];
@@ -429,8 +462,10 @@ public sealed class IssuancePolicyService(
         }
 
         string canonicalCn = string.IsNullOrEmpty(commonName)
-            ? canonicalNames[0]
-            : DomainPolicyEvaluator.CanonicaliseDomainPatternOrIdentity(commonName);
+            ? canonicalNames.Concat(ipNames).First()
+            : IsValidRequestedDnsIdentity(commonName, out string dnsCn) ? dnsCn
+            : IpAddressPolicy.TryParseAddress(commonName, out IPAddress ipCn) ? ipCn.ToString()
+            : commonName;
 
         return (true, null, new ValidatedCsrRequest(
             decoded,
@@ -438,7 +473,11 @@ public sealed class IssuancePolicyService(
             profile,
             canonicalCn,
             canonicalNames,
-            subject));
+            subject)
+        {
+            CanonicalIpIdentities = ipNames.Distinct(StringComparer.Ordinal)
+                .OrderBy(address => address, StringComparer.Ordinal).ToArray()
+        });
     }
 
     public static bool IsValidRequestedDnsIdentity(string rawName, out string canonical)
